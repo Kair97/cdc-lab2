@@ -23,7 +23,7 @@ does not slow down the client or the other peer. If a confirmation is lost, the 
 because its number is not new. The price is speed: one message per round trip.
 
 **One bug I had, how I found it, and a link to the commit that fixed it:** the tests passed, but they never restart a node. We
-restarted node-b by hand, wrote five new keys on it, and node-a got only the last two. After a restart node-b numbers its messages
+restarted node-b, wrote five new keys on it, and node-a got only the last two. After a restart node-b numbers its messages
 from 1 again. node-a had already taken messages 1 to 3 before the restart, so it took the first three new ones for repeats and
 ignored them, but still confirmed them, so there was no error anywhere. Now every start of a node has a random run id, and messages
 are counted separately for each run: [commit 969d613](https://github.com/Kair97/cdc-lab2/commit/969d613b8733de1f05ba5f406512bef35ea8a0b2). A restarted node still loses

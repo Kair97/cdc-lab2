@@ -63,6 +63,10 @@ def receive(message):
             receive_chat(message["chat"], message["seen"])
         elif message["type"] == "write":
             keep(message["key"], message["version"])
+        elif message["type"] == "money":
+            receive_money(message["sender"], message["amount"])
+        elif message["type"] == "marker":
+            receive_marker(message["sender"], message["snapshot"])
 
 
 # ---------- Chat ----------
@@ -140,6 +144,58 @@ def keep(key, new):
     store[key] = [v for v in versions if not before_or_equal(v["vc"], new["vc"])] + [new]
 
 
+# ---------- Bank and Chandy-Lamport snapshot ----------
+
+balance = 1000
+snapshots = {}                                  # id -> {"balance", "in_flight", "open": peers whose marker is missing}
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        if to not in channels or not isinstance(amount, int) or not 0 < amount <= balance:
+            return False
+        balance -= amount
+        channels[to].send({"type": "money", "amount": amount})
+        return True
+
+
+def receive_money(sender, amount):
+    """Money that arrives after we recorded our balance, but before the sender's marker, was in flight."""
+    global balance
+    balance += amount
+    for snapshot in snapshots.values():
+        if sender in snapshot["open"]:
+            snapshot["in_flight"][sender].append(amount)
+
+
+def start_snapshot():
+    snapshot_id = uuid.uuid4().hex
+    with lock:
+        record(snapshot_id)
+    return snapshot_id
+
+
+def record(snapshot_id):
+    """Record the own balance and send a marker to every peer, before any later money."""
+    snapshots[snapshot_id] = {"balance": balance, "in_flight": {name: [] for name in PEER_NAMES}, "open": set(PEER_NAMES)}
+    for channel in channels.values():
+        channel.send({"type": "marker", "snapshot": snapshot_id})
+
+
+def receive_marker(sender, snapshot_id):
+    if snapshot_id not in snapshots:            # the first marker: this node joins the snapshot now
+        record(snapshot_id)
+    snapshots[snapshot_id]["open"].remove(sender)   # everything the sender sent before the marker is here
+
+
+def snapshot_result(snapshot_id):
+    with lock:
+        s = snapshots.get(snapshot_id)
+        return s and {"done": not s["open"], "balance": s["balance"],
+                      "in_flight": {name: list(amounts) for name, amounts in s["in_flight"].items()}}
+
+
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -171,6 +227,11 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = store.get(self.key(), [])
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            result = snapshot_result(self.path[len("/snapshot/"):])
+            return self.reply(200, result) if result else self.reply(404, {"error": "unknown snapshot"})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -180,6 +241,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
+        if self.path == "/transfer":
+            body = self.body()
+            ok = transfer(body.get("to"), body.get("amount"))
+            return self.reply(200 if ok else 400, {"ok": ok})
+        if self.path == "/snapshot":
+            return self.reply(200, {"id": start_snapshot()})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
