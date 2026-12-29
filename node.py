@@ -1,13 +1,89 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One node of the chat. Three copies of this program run as node-a, node-b and node-c."""
 import json
 import os
+import queue
+import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+PEER_NAMES = [p.split(":")[0] for p in PEERS]   # e.g. ["node-b", "node-c"]
 
+lock = threading.Lock()                         # protects everything below
+
+
+# ---------- Sending to other nodes ----------
+
+class Channel:
+    """Sends messages to one peer, one at a time and in order. Repeats each one until the peer confirms it."""
+
+    def __init__(self, address):
+        self.url = f"http://{address}/internal"
+        self.next_seq = 1
+        self.queue = queue.Queue()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def send(self, message):
+        """Only puts the message into the queue. Call it while holding the lock."""
+        self.queue.put({**message, "sender": NODE_ID, "seq": self.next_seq})
+        self.next_seq += 1
+
+    def run(self):
+        while True:
+            data = json.dumps(self.queue.get()).encode()
+            while not self.delivered(data):
+                time.sleep(0.2)
+
+    def delivered(self, data):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.url, data), timeout=1) as r:
+                return r.status == 200
+        except OSError:                         # refused, timeout, network is cut
+            return False
+
+
+channels = {name: Channel(address) for name, address in zip(PEER_NAMES, PEERS)}
+last_seq = {name: 0 for name in PEER_NAMES}     # number of the last message we took from each peer
+
+
+def receive(message):
+    """A message from another node. A repeated one has an old number and is ignored."""
+    with lock:
+        if message["seq"] <= last_seq[message["sender"]]:
+            return
+        last_seq[message["sender"]] = message["seq"]
+        receive_chat(message["chat"])
+
+
+# ---------- Chat ----------
+
+log = []                                        # messages in the order this node received them
+lamport = 0
+
+
+def say(text):
+    global lamport
+    with lock:
+        lamport += 1
+        chat = {"text": text, "from": NODE_ID, "lamport": lamport}
+        log.append(chat)
+        for channel in channels.values():
+            channel.send({"chat": chat})
+
+
+def receive_chat(chat):
+    global lamport
+    lamport = max(lamport, chat["lamport"]) + 1
+    log.append(chat)
+
+
+# ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 5                                 # do not wait forever for a client that was cut off
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -22,10 +98,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with lock:
+                messages = list(log)
+            return self.reply(200, {"messages": messages})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        if self.path == "/internal":
+            receive(self.body())
+            return self.reply(200, {"ok": True})
+        if self.path == "/say":
+            say(self.body()["text"])
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
@@ -34,4 +120,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128                    # the default of 5 is small for many clients at once
+
+
+if __name__ == "__main__":
+    Server(("0.0.0.0", 8000), Handler).serve_forever()
