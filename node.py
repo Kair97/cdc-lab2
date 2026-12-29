@@ -54,7 +54,7 @@ def receive(message):
         if message["seq"] <= last_seq[message["sender"]]:
             return
         last_seq[message["sender"]] = message["seq"]
-        receive_chat(message["chat"])
+        receive_chat(message["chat"], message["seen"])
 
 
 # ---------- Chat ----------
@@ -62,6 +62,8 @@ def receive(message):
 log = []                                        # messages in the order this node received them
 lamport = 0
 vector = {name: 0 for name in [NODE_ID, *PEER_NAMES]}
+shown = {name: 0 for name in vector}            # how many messages from each node are in the log
+waiting = []                                    # (chat, seen): arrived too early, something before them is missing
 
 
 def say(text):
@@ -70,18 +72,36 @@ def say(text):
         lamport += 1
         vector[NODE_ID] += 1
         chat = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vector)}
-        log.append(chat)
+        seen = dict(shown)                      # what this node had in the log before this message
+        show(chat)
         for channel in channels.values():
-            channel.send({"chat": chat})
+            channel.send({"chat": chat, "seen": seen})
 
 
-def receive_chat(chat):
+def show(chat):
+    log.append(chat)
+    shown[chat["from"]] += 1
+
+
+def receive_chat(chat, seen):
+    """Show every waiting message whose earlier messages are already here. Showing one can unlock another."""
+    waiting.append((chat, seen))
+    while ready := next((w for w in waiting if can_show(w[1])), None):
+        waiting.remove(ready)
+        count_as_received(ready[0])
+        show(ready[0])
+
+
+def can_show(seen):
+    return all(shown[name] >= count for name, count in seen.items())
+
+
+def count_as_received(chat):
     global lamport
     lamport = max(lamport, chat["lamport"]) + 1
     for name, count in chat["vc"].items():
         vector[name] = max(vector[name], count)
     vector[NODE_ID] += 1
-    log.append(chat)
 
 
 # ---------- HTTP ----------
