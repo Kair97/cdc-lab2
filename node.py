@@ -4,6 +4,7 @@ import os
 import queue
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -54,7 +55,10 @@ def receive(message):
         if message["seq"] <= last_seq[message["sender"]]:
             return
         last_seq[message["sender"]] = message["seq"]
-        receive_chat(message["chat"], message["seen"])
+        if message["type"] == "chat":
+            receive_chat(message["chat"], message["seen"])
+        elif message["type"] == "write":
+            keep(message["key"], message["version"])
 
 
 # ---------- Chat ----------
@@ -75,7 +79,7 @@ def say(text):
         seen = dict(shown)                      # what this node had in the log before this message
         show(chat)
         for channel in channels.values():
-            channel.send({"chat": chat, "seen": seen})
+            channel.send({"type": "chat", "chat": chat, "seen": seen})
 
 
 def show(chat):
@@ -104,6 +108,34 @@ def count_as_received(chat):
     vector[NODE_ID] += 1
 
 
+# ---------- Key-value store ----------
+
+store = {}                                      # key -> versions that no other version replaced
+own_counter = {}                                # key -> last counter this node used for this key
+
+
+def before_or_equal(x, y):
+    """True if a version with clock y already includes everything in a version with clock x."""
+    return all(y.get(name, 0) >= count for name, count in x.items())
+
+
+def put(key, value, context):
+    with lock:
+        own_counter[key] = max(own_counter.get(key, 0), context.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": {**context, NODE_ID: own_counter[key]}}
+        keep(key, version)
+        for channel in channels.values():
+            channel.send({"type": "write", "key": key, "version": version})
+
+
+def keep(key, new):
+    """Add a version, unless we have the same or a later one. Remove the versions that it replaces."""
+    versions = store.get(key, [])
+    if any(before_or_equal(new["vc"], v["vc"]) for v in versions):
+        return
+    store[key] = [v for v in versions if not before_or_equal(v["vc"], new["vc"])] + [new]
+
+
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -120,6 +152,10 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def key(self):
+        """The key in /kv/<key>, or None for other paths."""
+        return urllib.parse.unquote(self.path[len("/kv/"):]) if self.path.startswith("/kv/") else None
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
@@ -127,6 +163,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.key():
+            with lock:
+                versions = store.get(self.key(), [])
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -139,7 +179,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.key():
+            body = self.body()
+            put(self.key(), body["value"], body.get("context") or {})
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
