@@ -6,11 +6,14 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 PEER_NAMES = [p.split(":")[0] for p in PEERS]   # e.g. ["node-b", "node-c"]
+
+RUN_ID = uuid.uuid4().hex                       # new after every start, because message numbers start from 1 again
 
 lock = threading.Lock()                         # protects everything below
 
@@ -28,7 +31,7 @@ class Channel:
 
     def send(self, message):
         """Only puts the message into the queue. Call it while holding the lock."""
-        self.queue.put({**message, "sender": NODE_ID, "seq": self.next_seq})
+        self.queue.put({**message, "sender": NODE_ID, "run": RUN_ID, "seq": self.next_seq})
         self.next_seq += 1
 
     def run(self):
@@ -46,15 +49,16 @@ class Channel:
 
 
 channels = {name: Channel(address) for name, address in zip(PEER_NAMES, PEERS)}
-last_seq = {name: 0 for name in PEER_NAMES}     # number of the last message we took from each peer
+last_seq = {}                                   # (peer, its run) -> number of the last message we took from it
 
 
 def receive(message):
     """A message from another node. A repeated one has an old number and is ignored."""
     with lock:
-        if message["seq"] <= last_seq[message["sender"]]:
+        source = (message["sender"], message["run"])
+        if message["seq"] <= last_seq.get(source, 0):
             return
-        last_seq[message["sender"]] = message["seq"]
+        last_seq[source] = message["seq"]
         if message["type"] == "chat":
             receive_chat(message["chat"], message["seen"])
         elif message["type"] == "write":
