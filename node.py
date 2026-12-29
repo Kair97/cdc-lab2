@@ -61,13 +61,15 @@ def receive(message):
 
 log = []                                        # messages in the order this node received them
 lamport = 0
+vector = {name: 0 for name in [NODE_ID, *PEER_NAMES]}
 
 
 def say(text):
     global lamport
     with lock:
         lamport += 1
-        chat = {"text": text, "from": NODE_ID, "lamport": lamport}
+        vector[NODE_ID] += 1
+        chat = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vector)}
         log.append(chat)
         for channel in channels.values():
             channel.send({"chat": chat})
@@ -76,6 +78,9 @@ def say(text):
 def receive_chat(chat):
     global lamport
     lamport = max(lamport, chat["lamport"]) + 1
+    for name, count in chat["vc"].items():
+        vector[name] = max(vector[name], count)
+    vector[NODE_ID] += 1
     log.append(chat)
 
 
